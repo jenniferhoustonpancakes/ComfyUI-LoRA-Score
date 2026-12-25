@@ -129,8 +129,12 @@ def _session(path, device):
                      "MIGraphXExecutionProvider", "DmlExecutionProvider"):
             if name in available:
                 options = {}
-                if name == "CUDAExecutionProvider" and torch.cuda.is_available():
-                    options = {"device_id": index()}
+                if name == "CUDAExecutionProvider":
+                    # The default "EXHAUSTIVE" search re-tunes for every new
+                    # input length, which is very slow for audio
+                    options = {"cudnn_conv_algo_search": "HEURISTIC"}
+                    if torch.cuda.is_available():
+                        options["device_id"] = index()
                 providers.append((name, options))
     providers.append("CPUExecutionProvider")
     settings = ort.SessionOptions()
@@ -348,20 +352,64 @@ def _to_mono16k(audios, label):
     return np.ascontiguousarray(pcm)
 
 
-def voice_score(test_audios, ref_audios, line, report_progress):
+def _mel_filters():
+    """80 Kaldi-style triangular filters, 20 Hz to 7600 Hz, for a 512-point FFT."""
+    def mel(hz):
+        return 1127.0 * np.log(1.0 + np.asarray(hz) / 700.0)
+
+    edges = np.linspace(mel(20.0), mel(7600.0), 82)
+    bins = mel(np.arange(256) * RATE / 512)[None]
+    left, centre, right = edges[:-2, None], edges[1:-1, None], edges[2:, None]
+    weights = np.minimum((bins - left) / (centre - left), (right - bins) / (right - centre))
+    return np.pad(np.maximum(weights, 0), ((0, 0), (0, 1))).astype(np.float32)
+
+
+MEL = _mel_filters()
+POVEY = ((0.5 - 0.5 * np.cos(2 * np.pi * np.arange(400) / 399)) ** 0.85).astype(np.float32)
+
+
+def _features(samples):
+    """[frames, 80] log-mel features, matching what sherpa-onnx feeds CAM++."""
+    n = len(samples)
+    frames = (n + 80) // 160
+    index = (np.arange(frames)[:, None] * 160 - 120 + np.arange(400)) % (2 * n)
+    index = np.where(index < n, index, 2 * n - 1 - index)  # mirror at both ends
+    x = samples[index]
+    x = x - x.mean(axis=1, keepdims=True)
+    x = x - 0.97 * np.concatenate([x[:, :1], x[:, :-1]], axis=1)  # pre-emphasis
+    power = np.abs(np.fft.rfft(x * POVEY, 512)).astype(np.float32) ** 2
+    mels = np.log(np.maximum(power @ MEL.T, np.finfo(np.float32).eps))
+    return (mels - mels.mean(axis=0)).astype(np.float32)
+
+
+def _embed_many(session, clips, advance, batch=32):
+    """Unit speaker embeddings, in order. Equal-length clips run as one batch."""
+    groups = {}
+    for i, clip in enumerate(clips):
+        groups.setdefault(len(clip), []).append(i)
+    result, done = [None] * len(clips), 0
+    for members in groups.values():
+        for first in range(0, len(members), batch):
+            chosen = members[first:first + batch]
+            features = np.stack([_features(clips[i]) for i in chosen])
+            vectors = session.run(None, {"x": features})[0]
+            for i, vector in zip(chosen, vectors):
+                result[i] = unit(vector)
+            done += len(chosen)
+            advance(done / len(clips))
+    return result
+
+
+def voice_score(test_audios, ref_audios, line, device, report_progress, timings):
     """Return (report_text, graph_data)."""
-    import sherpa_onnx as sh
+    import sherpa_onnx as sh  # speech detection only
 
+    started = time.perf_counter()
     vad_path = model(SHERPA, "asr-models/silero_vad.onnx")
-    speaker = model(SHERPA, "speaker-recongition-models/" + VOICE_MODEL)
-    extractor = sh.SpeakerEmbeddingExtractor(
-        sh.SpeakerEmbeddingExtractorConfig(model=speaker, num_threads=2, provider="cpu"))
-
-    def embed(samples):
-        stream = extractor.create_stream()
-        stream.accept_waveform(RATE, samples)
-        stream.input_finished()
-        return unit(extractor.compute(stream)) if extractor.is_ready(stream) else None
+    speaker = _session(model(SHERPA, "speaker-recongition-models/" + VOICE_MODEL), device)
+    used = speaker.get_providers()[0].replace("ExecutionProvider", "")
+    log(f"Voice model running on {used}")
+    timings["load voice model"] = time.perf_counter() - started
 
     def speech_of(pcm, label):
         """Return (speech samples joined together, per-sample speech mask)."""
@@ -393,26 +441,20 @@ def voice_score(test_audios, ref_audios, line, report_progress):
             raise ValueError(f"Less than one second of speech detected in the {label} audio.")
         return speech, mask
 
-    def vectors_of(speech, label):
+    def clips_of(speech):
         width = min(len(speech), 4 * RATE)
         count = min(24, (len(speech) + 4 * RATE - 1) // (4 * RATE))
-        vectors = [embed(speech[s:s + width])
-                   for s in np.linspace(0, len(speech) - width, count, dtype=int)]
-        vectors = [v for v in vectors if v is not None]
-        if not vectors:
-            raise ValueError(f"No usable speaker embeddings in the {label} audio.")
-        return vectors
+        return [speech[s:s + width]
+                for s in np.linspace(0, len(speech) - width, count, dtype=int)]
 
     report_progress(0.05)
+    started = time.perf_counter()
     ref_speech, _ = speech_of(_to_mono16k(ref_audios, "reference"), "reference")
     pcm = _to_mono16k(test_audios, "test")
     report_progress(0.15)
     speech, mask = speech_of(pcm, "test")
     report_progress(0.25)
-    target = unit(np.mean(vectors_of(ref_speech, "reference"), axis=0))
-    score = float(np.median([v @ target for v in vectors_of(speech, "test")]))
-
-    report_progress(0.45)
+    timings["speech detection"] = time.perf_counter() - started
     # Similarity over time: 2 s windows every 0.5 s (wider apart for long audio). NaN leaves a gap where
     # there is under 1 s of speech to judge.
     width = min(2 * RATE, len(pcm))
@@ -420,13 +462,26 @@ def voice_score(test_audios, ref_audios, line, report_progress):
     starts = list(range(0, len(pcm) - width + 1, hop))
     if starts[-1] != len(pcm) - width:
         starts.append(len(pcm) - width)
-    times, values = [], []
-    for number, start in enumerate(starts, 1):
-        report_progress(0.45 + 0.55 * number / len(starts))
+    times, windows, rows = [], [], []
+    for row, start in enumerate(starts):
         window = pcm[start:start + width][mask[start:start + width]]
-        vector = embed(window) if len(window) >= RATE else None
         times.append((start + width / 2) / RATE)
-        values.append(float(vector @ target) if vector is not None else np.nan)
+        if len(window) >= RATE:
+            windows.append(window)
+            rows.append(row)
+
+    # Everything the model has to do, in one call so it can be batched
+    started = time.perf_counter()
+    ref_clips, test_clips = clips_of(ref_speech), clips_of(speech)
+    vectors = _embed_many(speaker, ref_clips + test_clips + windows,
+                          lambda part: report_progress(0.25 + 0.75 * part))
+    split = len(ref_clips) + len(test_clips)
+    target = unit(np.mean(vectors[:len(ref_clips)], axis=0))
+    score = float(np.median([v @ target for v in vectors[len(ref_clips):split]]))
+    values = [np.nan] * len(starts)
+    for row, vector in zip(rows, vectors[split:]):
+        values[row] = float(vector @ target)
+    timings["voice model"] = time.perf_counter() - started
 
     seconds, ref_seconds = len(speech) / RATE, len(ref_speech) / RATE
     note = " Short sample." if min(seconds, ref_seconds) < 3 else ""
@@ -434,7 +489,8 @@ def voice_score(test_audios, ref_audios, line, report_progress):
     verdict = "at or above" if score >= line else "below"
     text = (f"Voice similarity   {score:+.3f}  ({verdict} the same-person line {line:.2f})\n"
             f"Time windows at or above the line: {sum(v >= line for v in judged)}/{len(judged)}\n"
-            f"Speech detected: {seconds:.1f}s test, {ref_seconds:.1f}s reference.{note}")
+            f"Speech detected: {seconds:.1f}s test, {ref_seconds:.1f}s reference.{note}\n"
+            f"Voice model ran on {used}.")
     return text, {"pcm": pcm, "mask": mask, "times": times, "values": values,
                   "score": score, "line": line}
 
@@ -606,7 +662,7 @@ class LoRAScore:
                                              "tooltip": "0 scores every image."}),
                 "fps": ("FLOAT", {"default": 24.0, "min": 0.0, "max": 240.0,
                                   "tooltip": "For the time axis. 0 shows image numbers."}),
-                "device": (["auto", "cpu"], {"tooltip": "Where the face models run."}),
+                "device": (["auto", "cpu"], {"tooltip": "Where the face and voice models run."}),
                 "voice_same_person_line": ("FLOAT", {"default": SAME_VOICE, "min": 0.0,
                                                      "max": 1.0, "step": 0.01}),
                 "face_same_person_line": ("FLOAT", {"default": SAME_PERSON, "min": 0.0,
@@ -660,13 +716,15 @@ class LoRAScore:
             if voice_steps:
                 try:
                     text, data = voice_score(
-                        gen_audio, ref_audio, line,
-                        lambda part: progress.to(base + part * voice_steps, "voice"))
+                        gen_audio, ref_audio, line, device,
+                        lambda part: progress.to(base + part * voice_steps, "voice"),
+                        timings)
                 except (ValueError, RuntimeError, OSError) as error:
                     text = f"Voice score unavailable\n{error}"
-                timings["voice"] = time.perf_counter() - started
             else:
                 text = "Voice score skipped (connect both reference_audio and test_audio)."
+            if voice_steps:
+                timings["voice total"] = time.perf_counter() - started
             progress.to(base + voice_steps, "voice graph")
             started = time.perf_counter()
             voice_image = voice_graph(data, font_size) if data else _message_image(text, font_size)

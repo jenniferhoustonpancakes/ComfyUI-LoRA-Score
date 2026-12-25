@@ -1,5 +1,3 @@
-<img width="1672" height="810" alt="s-example" src="https://github.com/user-attachments/assets/3224164f-4e12-4740-bb95-0614dcf83b75" />
-
 # LoRA Score (ComfyUI node)
 
 ## Install
@@ -32,8 +30,9 @@ With one test image, the face graph compares it with each reference
 (best 8 shown). With several, it plots similarity across them.
 
 ## GPU
-With `device` on `auto`, face detection and recognition use the GPU if ONNX Runtime
-offers one. The report and console say which was used. Voice runs on the CPU.
+With `device` on `auto`, the face and speaker models use the GPU if ONNX Runtime
+offers one. The report and console say which was used. Speech detection
+(finding where someone is talking) stays on the CPU.
 
 ## Same-person lines and text size
 `face_same_person_line` defaults to 0.363 (OpenCV's published value).
