@@ -1,3 +1,5 @@
+<img width="1672" height="810" alt="s-example" src="https://github.com/user-attachments/assets/3224164f-4e12-4740-bb95-0614dcf83b75" />
+
 # LoRA Score (ComfyUI node)
 
 ## Install
