@@ -1,0 +1,4 @@
+opencv-python-headless>=4.10
+matplotlib>=3.7
+sherpa-onnx
+tqdm
